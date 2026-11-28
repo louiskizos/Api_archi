@@ -6,10 +6,14 @@ from django.contrib.auth.models import AbstractUser
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.conf import settings
+import secrets
+from django.utils import timezone
 
 # ==========================================
 # 1. GESTION DES UTILISATEURS ET RÔLES
 # ==========================================
+
+
 class User(AbstractUser):
     ROLE_CHOICES = (
         ('admin', 'Administrateur'),
@@ -238,3 +242,101 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"{self.get_type_notification_display()} pour {self.destinataire.username}"
+
+# =================================================
+# 9. LIEN DE DÉPÔT ÉPHÉMÈRE (PARTENAIRE EXTERNE)
+# =================================================
+
+
+class LienDepotEphemere(models.Model):
+    """
+    Lien d'upload temporaire et régénérable permettant à un partenaire externe
+    de déposer des documents, photos ou vidéos dans un Dossier ou Dossier_juridique.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    token = models.CharField(max_length=128, unique=True, db_index=True, editable=False)
+
+    # Cible : dossier système et/ou dossier juridique
+    dossier = models.ForeignKey(
+        Dossier, on_delete=models.CASCADE, null=True, blank=True, related_name='liens_depot'
+    )
+    dossier_juridique = models.ForeignKey(
+        Dossier_juridique, on_delete=models.CASCADE, null=True, blank=True, related_name='liens_depot'
+    )
+
+    # Traçabilité interne & partenaire
+    cree_par = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='liens_depot_crees'
+    )
+    partenaire_nom = models.CharField(
+        max_length=150, blank=True, null=True,
+        help_text="Ex: Partenaire X, Huissier, Expert terrain..."
+    )
+    partenaire_contact = models.CharField(
+        max_length=150, blank=True, null=True,
+        help_text="Email ou téléphone optionnel du partenaire"
+    )
+
+    # Cycle de vie et sécurité
+    expires_at = models.DateTimeField()
+    est_revoque = models.BooleanField(default=False)
+    nombre_uploads_max = models.PositiveIntegerField(
+        default=20, help_text="Nombre maximum de fichiers acceptés sur ce lien actif"
+    )
+    nombre_uploads_effectues = models.PositiveIntegerField(default=0, editable=False)
+    taille_max_mo = models.PositiveIntegerField(
+        default=100, help_text="Taille max par fichier en Mo (ex: 100 pour vidéos/photos)"
+    )
+
+    # Audit
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    dernier_acces_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        verbose_name = "Lien de dépôt éphémère"
+        verbose_name_plural = "Liens de dépôt éphémères"
+        ordering = ['-created_at']
+
+    def __str__(self):
+        cible = self.dossier_juridique or self.dossier
+        partenaire = self.partenaire_nom or "Externe"
+        return f"Lien [{partenaire}] -> {cible} (Expire: {self.expires_at:%d/%m/%Y %H:%M})"
+
+    def clean(self):
+        if not self.dossier and not self.dossier_juridique:
+            raise ValidationError(
+                "Le lien éphémère doit être rattaché à au moins un Dossier ou un Dossier juridique."
+            )
+
+    @staticmethod
+    def generer_token():
+        return secrets.token_urlsafe(32)
+
+    def save(self, *args, **kwargs):
+        if not self.token:
+            self.token = self.generer_token()
+        super().save(*args, **kwargs)
+
+    @property
+    def est_valide(self):
+        if self.est_revoque:
+            return False
+        if timezone.now() >= self.expires_at:
+            return False
+        if self.nombre_uploads_effectues >= self.nombre_uploads_max:
+            return False
+        return True
+
+    def regenerer(self, duree_heures=24, utilisateur=None):
+        """
+        Invalide le jeton actuel et en génère un nouveau avec une nouvelle expiration.
+        """
+        self.token = self.generer_token()
+        self.expires_at = timezone.now() + timezone.timedelta(hours=duree_heures)
+        self.est_revoque = False
+        self.nombre_uploads_effectues = 0
+        if utilisateur:
+            self.cree_par = utilisateur
+        self.save()
+        return self

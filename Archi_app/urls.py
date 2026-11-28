@@ -21,4 +21,13 @@ urlpatterns = [
     path('auth/logout/', LogoutJWTView.as_view(), name='logout'),
     path('users/', UserListView.as_view(), name='user-list'),
     path('auth/login/', EmailTokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('liens-depot/',LienDepotEphemereListCreateView.as_view(),name='lien-depot-liste-creer',),
+    path('liens-depot/<uuid:pk>/regenerer/',LienDepotEphemereRegenererView.as_view(),name='lien-depot-regenerer',),
+    path('liens-depot/<uuid:pk>/revoquer/',LienDepotEphemereRevoquerView.as_view(),name='lien-depot-revoquer',),
+    
+        # Accès partenaire externe via token éphémère
+    path('depot/<str:token>/infos/',DepotExterneInfoView.as_view(),name='depot-externe-infos',),
+    path('depot_fichier/<str:token>/upload/',DepotExterneUploadView.as_view(),name='depot-externe-upload',),
 ]
+
+

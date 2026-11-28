@@ -12,6 +12,19 @@ from .models import *
 from .serializers import *
 from .permission import IsOwnerOrSharedAccess
 from rest_framework_simplejwt.views import TokenObtainPairView
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import generics, status
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+
+
+
+
+
 
 class EmailTokenObtainPairView(TokenObtainPairView):
     serializer_class = EmailTokenObtainPairSerializer
@@ -322,3 +335,341 @@ class NotificationViewSet(viewsets.ModelViewSet):
         notification.est_lue = True
         notification.save()
         return Response({'status': 'Notification marquée comme lue.'}, status=status.HTTP_200_OK)
+
+
+
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiExample,
+    OpenApiParameter,
+    OpenApiResponse,
+    extend_schema,
+    extend_schema_view,
+)
+from rest_framework import generics, serializers, status
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import LienDepotEphemere
+from .serializers import (
+    DepotExterneInfoSerializer,
+    DepotExterneUploadSerializer,
+    LienDepotEphemereCreateSerializer,
+    LienDepotEphemereSerializer,
+    RegenererLienSerializer,
+)
+
+
+# Serializers légers pour documenter les réponses spécifiques dans Swagger
+class DetailMessageSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+
+
+class DepotExterneErreurSerializer(serializers.Serializer):
+    est_valide = serializers.BooleanField(required=False)
+    detail = serializers.CharField()
+
+
+class DepotExterneUploadResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+    fichier_id = serializers.UUIDField()
+    nom_original = serializers.CharField()
+    taille = serializers.IntegerField()
+    mime_type = serializers.CharField()
+
+
+def _get_lien_ou_erreur(token, mettre_a_jour_acces=False):
+    lien = get_object_or_404(
+        LienDepotEphemere.objects.select_related(
+            'dossier', 'dossier_juridique', 'cree_par'
+        ),
+        token=token,
+    )
+    if mettre_a_jour_acces:
+        lien.dernier_acces_at = timezone.now()
+        lien.save(update_fields=['dernier_acces_at'])
+    return lien
+
+
+# ==========================================
+# VUES INTERNES (Authentifiées Archi Doc)
+# ==========================================
+
+@extend_schema_view(
+    get=extend_schema(
+        tags=["Liens de dépôt éphémères (Interne)"],
+        summary="Lister les liens de dépôt éphémères",
+        description=(
+            "Retourne la liste des liens de dépôt créés par l'utilisateur connecté "
+            "(ou tous les liens si l'utilisateur est administrateur)."
+        ),
+        responses={
+            200: LienDepotEphemereSerializer(many=True),
+            401: OpenApiResponse(description="Authentification requise"),
+        },
+    ),
+    post=extend_schema(
+        tags=["Liens de dépôt éphémères (Interne)"],
+        summary="Générer un lien de dépôt éphémère",
+        description=(
+            "Crée un nouveau lien temporaire rattaché à un dossier système ou juridique, "
+            "avec durée d'expiration, quotas, limite de taille et métadonnées optionnelles."
+        ),
+        request=LienDepotEphemereCreateSerializer,
+        responses={
+            201: LienDepotEphemereSerializer,
+            400: OpenApiResponse(description="Données invalides"),
+            401: OpenApiResponse(description="Authentification requise"),
+        },
+        examples=[
+            OpenApiExample(
+                "Exemple création lien partenaire",
+                value={
+                    "dossier_juridique": 12,
+                    "partenaire_nom": "Partenaire X",
+                    "partenaire_contact": "partenaire@exemple.org",
+                    "duree_heures": 48,
+                    "nombre_uploads_max": 15,
+                    "taille_max_mo": 100,
+                    "metadata": {"lot": "terrain-nord", "source": "mission-01"},
+                },
+                request_only=True,
+            )
+        ],
+    ),
+)
+
+
+class LienDepotEphemereListCreateView(generics.ListCreateAPIView):
+    """
+    GET  : Liste les liens de dépôt éphémères créés par l'utilisateur (ou tous pour admin).
+    POST : Génère un nouveau lien de dépôt éphémère pour un dossier ou dossier juridique.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = LienDepotEphemere.objects.select_related(
+            'dossier', 'dossier_juridique', 'cree_par'
+        )
+        if getattr(user, 'role', None) == 'admin' or user.is_superuser:
+            return qs
+        return qs.filter(cree_par=user)
+
+    def get_serializer_class(self):
+        if self.request.method == 'POST':
+            return LienDepotEphemereCreateSerializer
+        return LienDepotEphemereSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        lien = serializer.save()
+        sortie = LienDepotEphemereSerializer(lien, context={'request': request})
+        return Response(sortie.data, status=status.HTTP_201_CREATED)
+
+
+class LienDepotEphemereRegenererView(APIView):
+    """
+    POST : Régénère un nouveau token pour ce lien éphémère, réinitialise le compteur
+    et prolonge la date d'expiration (l'ancien token devient immédiatement invalide).
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Liens de dépôt éphémères (Interne)"],
+        summary="Régénérer l'URL / le token d'un lien éphémère",
+        description=(
+            "Invalide immédiatement l'ancien token, génère un nouveau token avec une nouvelle "
+            "date d'expiration et remet le compteur d'uploads à zéro."
+        ),
+        request=RegenererLienSerializer,
+        responses={
+            200: LienDepotEphemereSerializer,
+            401: OpenApiResponse(description="Authentification requise"),
+            403: OpenApiResponse(response=DetailMessageSerializer, description="Accès refusé"),
+            404: OpenApiResponse(description="Lien introuvable"),
+        },
+        examples=[
+            OpenApiExample(
+                "Régénérer pour 24h",
+                value={"duree_heures": 24},
+                request_only=True,
+            )
+        ],
+    )
+    def post(self, request, pk):
+        lien = get_object_or_404(LienDepotEphemere, pk=pk)
+
+        if (
+            lien.cree_par != request.user
+            and getattr(request.user, 'role', None) != 'admin'
+            and not request.user.is_superuser
+        ):
+            return Response(
+                {"detail": "Vous n'êtes pas autorisé à régénérer ce lien."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = RegenererLienSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        duree_heures = serializer.validated_data.get('duree_heures', 24)
+
+        lien.regenerer(duree_heures=duree_heures, utilisateur=request.user)
+        sortie = LienDepotEphemereSerializer(lien, context={'request': request})
+        return Response(sortie.data, status=status.HTTP_200_OK)
+
+
+class LienDepotEphemereRevoquerView(APIView):
+    """
+    POST : Révoque immédiatement un lien éphémère avant son expiration.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Liens de dépôt éphémères (Interne)"],
+        summary="Révoquer un lien de dépôt éphémère",
+        description="Désactive immédiatement le lien afin qu'aucun nouveau dépôt ne puisse être effectué.",
+        request=None,
+        responses={
+            200: DetailMessageSerializer,
+            401: OpenApiResponse(description="Authentification requise"),
+            403: OpenApiResponse(response=DetailMessageSerializer, description="Accès refusé"),
+            404: OpenApiResponse(description="Lien introuvable"),
+        },
+    )
+    def post(self, request, pk):
+        lien = get_object_or_404(LienDepotEphemere, pk=pk)
+
+        if (
+            lien.cree_par != request.user
+            and getattr(request.user, 'role', None) != 'admin'
+            and not request.user.is_superuser
+        ):
+            return Response(
+                {"detail": "Vous n'êtes pas autorisé à révoquer ce lien."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        lien.est_revoque = True
+        lien.save(update_fields=['est_revoque', 'updated_at'])
+        return Response(
+            {"detail": "Lien de dépôt révoqué avec succès."},
+            status=status.HTTP_200_OK,
+        )
+
+
+# ==========================================
+# VUES PUBLIQUES (Partenaire externe via token)
+# ==========================================
+
+class DepotExterneInfoView(APIView):
+    """
+    GET : Permet à la page partenaire de vérifier si le lien est valide,
+    sa date d'expiration et les limites de dépôt.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        tags=["Dépôt externe (Partenaire)"],
+        summary="Vérifier la validité et les infos d'un lien de dépôt",
+        description=(
+            "Endpoint public utilisé par le portail partenaire pour contrôler si le token "
+            "est toujours valide, connaître la date d'expiration, la taille max et le quota restant."
+        ),
+        parameters=[
+            OpenApiParameter(
+                name="token",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.PATH,
+                description="Jeton secret éphémère présent dans l'URL du partenaire",
+            )
+        ],
+        responses={
+            200: DepotExterneInfoSerializer,
+            404: OpenApiResponse(description="Token inconnu"),
+            410: OpenApiResponse(
+                response=DepotExterneErreurSerializer,
+                description="Lien expiré, régénéré, révoqué ou quota atteint",
+            ),
+        },
+    )
+    
+    def get(self, request, token):
+        lien = _get_lien_ou_erreur(token, mettre_a_jour_acces=True)
+        if not lien.est_valide:
+            return Response(
+                {
+                    "est_valide": False,
+                    "detail": "Ce lien de dépôt a expiré, a été régénéré ou a atteint sa limite d'envoi.",
+                },
+                status=status.HTTP_410_GONE,
+            )
+        serializer = DepotExterneInfoSerializer(lien)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class DepotExterneUploadView(APIView):
+    """
+    POST : Dépose un fichier (document, photo ou vidéo) via le lien éphémère.
+    """
+    permission_classes = [AllowAny]
+    parser_classes = [MultiPartParser, FormParser]
+
+    @extend_schema(
+        tags=["Dépôt externe (Partenaire)"],
+        summary="Téléverser un fichier via un lien éphémère",
+        description=(
+            "Permet au partenaire externe d'envoyer un document, une photo ou une vidéo "
+            "dans le dossier cible associé au token valide."
+        ),
+        parameters=[
+            OpenApiParameter(
+                name="token",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.PATH,
+                description="Jeton secret éphémère du lien de dépôt",
+            )
+        ],
+        request=DepotExterneUploadSerializer,
+        responses={
+            201: DepotExterneUploadResponseSerializer,
+            400: OpenApiResponse(description="Fichier invalide (taille, extension ou MIME)"),
+            404: OpenApiResponse(description="Token inconnu"),
+            410: OpenApiResponse(
+                response=DepotExterneErreurSerializer,
+                description="Lien expiré, régénéré, révoqué ou quota atteint",
+            ),
+        },
+    )
+    def post(self, request, token):
+        lien = _get_lien_ou_erreur(token, mettre_a_jour_acces=False)
+
+        if not lien.est_valide:
+            return Response(
+                {
+                    "detail": "Ce lien de dépôt n'est plus actif (expiré, régénéré ou quota atteint)."
+                },
+                status=status.HTTP_410_GONE,
+            )
+
+        serializer = DepotExterneUploadSerializer(
+            data=request.data, context={'lien': lien, 'request': request}
+        )
+        serializer.is_valid(raise_exception=True)
+        fichier_obj = serializer.save()
+
+        return Response(
+            {
+                "message": "Fichier déposé avec succès.",
+                "fichier_id": str(fichier_obj.id),
+                "nom_original": fichier_obj.nom_original,
+                "taille": fichier_obj.taille,
+                "mime_type": fichier_obj.mime_type,
+            },
+            status=status.HTTP_201_CREATED,
+        )
