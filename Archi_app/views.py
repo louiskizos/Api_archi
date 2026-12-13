@@ -673,3 +673,71 @@ class DepotExterneUploadView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+@extend_schema_view(
+    list=extend_schema(
+        tags=["Crime faits"],
+        summary="Lister les faits crime et pénal",
+        parameters=[
+            OpenApiParameter(
+                name="type_sujet",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                description="Filtrer par type de sujet (humain ou animal).",
+                enum=["humain", "animal"],
+            ),
+            OpenApiParameter(
+                name="nature_crime",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                description="Filtrer par nature du crime.",
+                enum=["assassinat", "menace", "vol", "agression"],
+            ),
+            OpenApiParameter(
+                name="lieu",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                description="Recherche partielle sur le lieu.",
+            ),
+        ],
+    ),
+    retrieve=extend_schema(
+        tags=["Faits crime et pénal"],
+        summary="Récupérer un fait crime et pénal",
+    ),
+    create=extend_schema(
+        tags=["Faits crime et pénal"],
+        summary="Créer un fait crime et pénal",
+    ),
+    update=extend_schema(
+        tags=["Faits crime et pénal"],
+        summary="Mettre à jour un fait crime et pénal",
+    ),
+    partial_update=extend_schema(
+        tags=["Faits crime et pénal"],
+        summary="Modifier partiellement un fait crime et pénal",
+    ),
+    destroy=extend_schema(
+        tags=["Faits crime et pénal"],
+        summary="Supprimer un fait crime et pénal",
+    ),
+)
+class FaitCrimePenalViewSet(viewsets.ModelViewSet):
+    serializer_class = FaitCrimePenalSerializer
+
+    def get_queryset(self):
+        queryset = FaitCrimePenal.objects.all()
+
+        type_sujet = self.request.query_params.get('type_sujet')
+        nature_crime = self.request.query_params.get('nature_crime')
+        lieu = self.request.query_params.get('lieu')
+
+        if type_sujet:
+            queryset = queryset.filter(type_sujet=type_sujet)
+        if nature_crime:
+            queryset = queryset.filter(nature_crime=nature_crime)
+        if lieu:
+            queryset = queryset.filter(lieu__icontains=lieu)
+
+        return queryset

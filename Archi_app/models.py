@@ -8,6 +8,7 @@ from django.core.exceptions import ValidationError
 from django.conf import settings
 import secrets
 from django.utils import timezone
+from django.conf import settings
 
 # ==========================================
 # 1. GESTION DES UTILISATEURS ET RÔLES
@@ -340,3 +341,78 @@ class LienDepotEphemere(models.Model):
             self.cree_par = utilisateur
         self.save()
         return self
+
+
+# ==========================================
+# 10. CRIME ET PÉNAL (FUTUR MODULE)
+# ==========================================
+
+NATURE_CRIME = (
+    ('assassinat', 'Assassinat'),
+    ('menace', 'Menace'),
+    ('vol', 'Vol'),
+    ('agression', 'Agression'),
+)
+
+TYPE_SUJET = (
+    ('humain', 'Humain'),
+    ('animal', 'Animal'),
+)
+
+ETAT_CIVIL_CHOICES = (
+    ('celibataire', 'Célibataire'),
+    ('marie', 'Marié(e)'),
+    ('veuf', 'Veuf / Veuve'),
+    ('divorce', 'Divorcé(e)'),
+)
+
+
+class FaitCrimePenal(models.Model):
+
+    # Sujet commun (humain ou animal)
+    type_sujet = models.CharField(
+        max_length=10,
+        choices=TYPE_SUJET,
+        default='humain',
+    )
+    nom_complet = models.CharField(max_length=150)
+    age = models.PositiveIntegerField(blank=True, null=True)
+
+    # Champs spécifiques : Humain
+    etat_civil = models.CharField(
+        max_length=20,
+        choices=ETAT_CIVIL_CHOICES,
+        blank=True,
+        null=True,
+    )
+    numero_identite = models.CharField(max_length=50, blank=True, null=True)
+    profession = models.CharField(max_length=100, blank=True, null=True)
+    adresse_residence = models.CharField(max_length=200, blank=True, null=True)
+
+    # Champs spécifiques : Animal
+    espece = models.CharField(max_length=100, blank=True, null=True)
+    race = models.CharField(max_length=100, blank=True, null=True)
+    # Circonstances du fait
+    nature_crime = models.CharField(
+        max_length=20,
+        choices=NATURE_CRIME,
+        default='menace',
+    )
+    lieu_circonstance = models.CharField(max_length=150, blank=True, null=True)
+    date_circonstance = models.DateField(blank=True, null=True)
+    observations = models.TextField(blank=True, null=True)
+    cree_le = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Fait crime et pénal"
+        verbose_name_plural = "Faits crime et pénal"
+        ordering = ['-date_circonstance', '-cree_le']
+
+    def clean(self):
+        if self.type_sujet == 'animal' and not self.espece:
+            raise ValidationError({
+                'espece': "L'espèce est requise lorsque le sujet est un animal."
+            })
+
+    def __str__(self):
+        return f"{self.get_nature_crime_display()} - {self.nom_complet}"

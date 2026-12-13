@@ -446,3 +446,47 @@ class DepotExterneUploadSerializer(serializers.Serializer):
         )
 
         return fichier_obj
+
+
+from rest_framework import serializers
+from .models import FaitCrimePenal
+
+
+class FaitCrimePenalSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FaitCrimePenal
+        fields = [
+            'id',
+            'type_sujet',
+            'nom_complet',
+            'age',
+            'observations',
+            'etat_civil',
+            'numero_identite',
+            'profession',
+            'adresse_residence',
+            'espece',
+            'race',
+            'nature_crime',
+            'date_circonstance',
+            'cree_le',
+        ]
+        read_only_fields = ['id', 'cree_le']
+
+    def validate(self, attrs):
+        instance = getattr(self, 'instance', None)
+        type_sujet = attrs.get(
+            'type_sujet',
+            instance.type_sujet if instance else 'humain',
+        )
+        espece = attrs.get(
+            'espece',
+            instance.espece if instance else None,
+        )
+
+        if type_sujet == 'animal' and not espece:
+            raise serializers.ValidationError({
+                'espece': "L'espèce est requise lorsque le sujet est un animal."
+            })
+
+        return attrs
